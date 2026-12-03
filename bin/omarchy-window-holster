@@ -337,6 +337,36 @@ def setup_persistent_bindings():
     except Exception:
         pass
 
+def _is_owned_plugin_symlink(symlink_target: Path) -> bool:
+    """Return True only if an existing symlink clearly belongs to omarchy-window-holster."""
+    try:
+        raw_target = os.readlink(symlink_target)
+    except OSError:
+        return False
+
+    target_path = Path(raw_target)
+    if not target_path.is_absolute():
+        target_path = symlink_target.parent / target_path
+    norm_path = Path(os.path.normpath(str(target_path)))
+
+    # If the target exists on disk, verify it is a bin/omarchy-window-holster belonging
+    # to a plugin manifest whose id is "omarchy-window-holster".
+    try:
+        resolved = symlink_target.resolve(strict=True)
+        manifest_path = resolved.parent.parent / "manifest.json"
+        if resolved.name == "omarchy-window-holster" and resolved.parent.name == "bin" and manifest_path.is_file():
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if data.get("id") == "omarchy-window-holster":
+                return True
+        return False
+    except OSError:
+        # For a dangling symlink (e.g. from a removed plugin directory), only replace it
+        # if its path structure matches an omarchy-window-holster plugin binary.
+        parts = norm_path.parts
+        return len(parts) >= 3 and parts[-3:] == ("omarchy-window-holster", "bin", "omarchy-window-holster")
+    except Exception:
+        return False
+
 def cmd_setup(persist=False):
     """Setup CLI symlink and register live bindings in Hyprland in-memory.
     Never overwrites or modifies user configuration files without explicit user consent (persist=True).
@@ -347,16 +377,18 @@ def cmd_setup(persist=False):
         local_bin.mkdir(parents=True, exist_ok=True)
         symlink_target = local_bin / "omarchy-window-holster"
         current_bin = Path(__file__).resolve()
-        # Only manage the target if it does not exist, or if it is already a symlink.
-        # Never delete an existing regular file or directory that an unrelated program or user placed there.
+        # Only manage the target if it does not exist, or if it is an existing symlink
+        # whose ownership by omarchy-window-holster is verified.
+        # Never delete an unrelated user symlink, regular file, or directory.
         if symlink_target.is_symlink():
-            try:
-                if symlink_target.resolve() != current_bin:
+            if _is_owned_plugin_symlink(symlink_target):
+                try:
+                    resolved = symlink_target.resolve(strict=True)
+                except OSError:
+                    resolved = None
+                if resolved != current_bin:
                     symlink_target.unlink()
                     symlink_target.symlink_to(current_bin)
-            except Exception:
-                symlink_target.unlink()
-                symlink_target.symlink_to(current_bin)
         elif not symlink_target.exists():
             symlink_target.symlink_to(current_bin)
     except Exception:
@@ -1073,20 +1105,76 @@ def socket2_listener_loop():
             time.sleep(1)
 
 
-def cmd_watchdog():
+def _is_parent_alive(parent_pid: int) -> bool:
+    """Return True only while our original parent process is still our live parent.
+    Detects both reparenting (to PID 1 or a subreaper such as systemd --user) and zombie/dead parents.
+    """
+    if parent_pid <= 1 or os.getppid() != parent_pid:
+        return False
+    try:
+        os.kill(parent_pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    try:
+        stat_text = Path(f"/proc/{parent_pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = stat_text.rfind(")")
+        if rparen != -1:
+            state_char = stat_text[rparen + 2 : rparen + 3]
+            if state_char in ("Z", "X"):
+                return False
+    except Exception:
+        pass
+    return True
+
+
+def cmd_watchdog(expected_ppid=None):
     """Watchdog process spawned by Service.qml.
-    Listens on stdin for parent termination (EOF) and handles termination signals.
+    Monitors parent process lifetime via PR_SET_PDEATHSIG, signal handlers, and liveness checks.
     When the parent (omarchy-shell / plugin) quits or crashes, resets all windows.
     Also runs background socket2 listener for click-outside auto-retract.
     """
+    parent_pid = expected_ppid if (expected_ppid and expected_ppid > 0) else os.getppid()
     lock_file = STATE_DIR / "omarchy_holster_watchdog.pid"
     try:
         if lock_file.exists():
             old_pid = int(lock_file.read_text().strip())
-            os.kill(old_pid, 0)
-            return
+            if old_pid != os.getpid():
+                os.kill(old_pid, 0)
+                return
     except Exception:
         pass
+
+    cleaned = False
+    stop_event = threading.Event()
+
+    def on_exit(signum=None, frame=None):
+        nonlocal cleaned
+        if not cleaned:
+            cleaned = True
+            stop_event.set()
+            for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+                try:
+                    signal.signal(sig, signal.SIG_IGN)
+                except Exception:
+                    pass
+            try:
+                reset_all()
+            except Exception:
+                pass
+            try:
+                if lock_file.exists() and lock_file.read_text().strip() == str(os.getpid()):
+                    lock_file.unlink()
+            except Exception:
+                pass
+        sys.exit(0)
+
+    # Install cleanup signal handlers BEFORE registering PR_SET_PDEATHSIG so no
+    # parent-death signal can arrive while the default handler is still active.
+    signal.signal(signal.SIGTERM, on_exit)
+    signal.signal(signal.SIGHUP, on_exit)
+    signal.signal(signal.SIGINT, on_exit)
 
     try:
         lock_file.write_text(str(os.getpid()))
@@ -1101,28 +1189,10 @@ def cmd_watchdog():
     except Exception:
         pass
 
-    cleaned = False
-    stop_event = threading.Event()
-
-    def on_exit(signum=None, frame=None):
-        nonlocal cleaned
-        if not cleaned:
-            cleaned = True
-            stop_event.set()
-            try:
-                reset_all()
-            except Exception:
-                pass
-            try:
-                if lock_file.exists():
-                    lock_file.unlink()
-            except Exception:
-                pass
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, on_exit)
-    signal.signal(signal.SIGHUP, on_exit)
-    signal.signal(signal.SIGINT, on_exit)
+    # Verify parent liveness right after PR_SET_PDEATHSIG to close the
+    # startup/fork-to-prctl race window (if parent already exited, reparenting occurred).
+    if not _is_parent_alive(parent_pid):
+        on_exit()
 
     # Ensure default Hyprland shortcuts are active and persisted
     cmd_setup()
@@ -1131,9 +1201,12 @@ def cmd_watchdog():
     listener_thread = threading.Thread(target=socket2_listener_loop, daemon=True)
     listener_thread.start()
 
-    # Keep running until termination signal (SIGTERM from PR_SET_PDEATHSIG when parent dies, or SIGHUP/SIGINT)
+    # Keep running until termination signal (SIGTERM from PR_SET_PDEATHSIG, SIGHUP/SIGINT)
+    # or parent liveness check detects reparenting/exit.
     try:
         while not stop_event.is_set():
+            if not _is_parent_alive(parent_pid):
+                break
             stop_event.wait(timeout=1.0)
     except (KeyboardInterrupt, SystemExit):
         pass
@@ -1259,7 +1332,13 @@ def main():
     elif cmd in ("reset", "reset-all", "restore-all"):
         reset_all()
     elif cmd == "watchdog":
-        cmd_watchdog()
+        parent_pid_arg = None
+        if len(sys.argv) >= 3:
+            try:
+                parent_pid_arg = int(sys.argv[2])
+            except ValueError:
+                parent_pid_arg = None
+        cmd_watchdog(parent_pid_arg)
     elif cmd in ("submap-exit",):
         submap_reset()
     elif cmd == "list":

@@ -33,7 +33,7 @@ Item {
 
   Process {
     id: watchdogProc
-    command: [root.scriptPath, "watchdog"]
+    command: [root.scriptPath, "watchdog", Quickshell.processId.toString()]
     running: true
     onExited: function(exitCode) {
       if (!root.isDestroying && exitCode !== 0) {
