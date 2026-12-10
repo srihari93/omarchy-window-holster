@@ -12,6 +12,7 @@ import re
 import signal
 import time
 import threading
+import fcntl
 from pathlib import Path
 
 CONFIG_PATH = Path.home() / ".config" / "omarchy" / "holster.json"
@@ -1105,28 +1106,191 @@ def socket2_listener_loop():
             time.sleep(1)
 
 
+def _read_proc_info(pid: int):
+    """Inspect /proc/<pid> to obtain live process state, ppid, starttime, and cmdline."""
+    if pid <= 1:
+        return None
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, PermissionError, OSError):
+        return None
+
+    proc_dir = Path(f"/proc/{pid}")
+    try:
+        stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = stat_text.rfind(")")
+        if rparen == -1:
+            return None
+        fields = stat_text[rparen + 2 :].split()
+        if len(fields) < 20:
+            return None
+        state_char = fields[0]
+        if state_char in ("Z", "X"):
+            return None
+        ppid = int(fields[1])
+        starttime = fields[19]
+
+        raw_cmdline = (proc_dir / "cmdline").read_bytes()
+        argv = [arg.decode("utf-8", errors="ignore") for arg in raw_cmdline.split(b"\x00") if arg]
+        return {
+            "pid": pid,
+            "state": state_char,
+            "ppid": ppid,
+            "starttime": starttime,
+            "argv": argv,
+        }
+    except Exception:
+        return None
+
+
+def _is_watchdog_argv(argv) -> bool:
+    """Return True if argv belongs to an omarchy-window-holster watchdog invocation."""
+    if len(argv) < 2 or "watchdog" not in argv[1:]:
+        return False
+    return any(Path(arg).name == "omarchy-window-holster" for arg in argv)
+
+
+def _is_verified_watchdog_holder(meta_lock_file: Path, expected_parent_pid: int, strict_parent: bool):
+    """Verify whether the active flock holder genuinely watches expected_parent_pid (or a live shell if CLI).
+    Returns (is_valid_duplicate, holder_pid_to_replace_or_none).
+    """
+    try:
+        raw_meta = meta_lock_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if not raw_meta:
+            return False, None
+        meta = json.loads(raw_meta)
+        holder_pid = int(meta.get("pid", 0))
+        holder_ppid = int(meta.get("parent_pid", 0))
+        holder_starttime = str(meta.get("starttime", ""))
+    except Exception:
+        return False, None
+
+    if holder_pid <= 1 or holder_pid == os.getpid():
+        return False, None
+
+    holder_info = _read_proc_info(holder_pid)
+    if not holder_info:
+        return False, None
+
+    # Confirm exact process identity (no PID reuse) and verify it runs our watchdog command.
+    if holder_info["starttime"] != holder_starttime or not _is_watchdog_argv(holder_info["argv"]):
+        return False, None
+
+    # Holder is a genuine watchdog; verify its watched parent is still alive and un-reparented.
+    watched_parent_alive = (
+        holder_ppid > 1
+        and holder_info["ppid"] == holder_ppid
+        and _read_proc_info(holder_ppid) is not None
+    )
+    if not watched_parent_alive:
+        return False, holder_pid
+
+    if strict_parent and holder_ppid != expected_parent_pid:
+        return False, holder_pid
+
+    return True, None
+
+
+def _extract_watchdog_ppid_arg(argv):
+    """Extract optional explicit parent PID argument passed after 'watchdog' in argv."""
+    try:
+        idx = argv.index("watchdog")
+        if idx + 1 < len(argv):
+            val = int(argv[idx + 1])
+            if val > 0:
+                return val
+    except Exception:
+        pass
+    return None
+
+
+def _is_verified_pidfile_watchdog(lock_file: Path, expected_parent_pid: int, strict_parent: bool) -> bool:
+    """Verify legacy/unflocked pidfile holder strictly via /proc cmdline, ppid, and parent liveness."""
+    try:
+        if not lock_file.exists():
+            return False
+        holder_pid = int(lock_file.read_text(encoding="utf-8", errors="ignore").strip())
+    except Exception:
+        return False
+
+    if holder_pid <= 1 or holder_pid == os.getpid():
+        return False
+
+    holder_info = _read_proc_info(holder_pid)
+    if not holder_info or not _is_watchdog_argv(holder_info["argv"]):
+        return False
+
+    explicit_ppid = _extract_watchdog_ppid_arg(holder_info["argv"])
+    watched_ppid = explicit_ppid if explicit_ppid is not None else holder_info["ppid"]
+    if watched_ppid <= 1 or holder_info["ppid"] != watched_ppid or _read_proc_info(watched_ppid) is None:
+        return False
+
+    if strict_parent and watched_ppid != expected_parent_pid:
+        return False
+
+    return True
+
+
+def _acquire_watchdog_lock(lock_file: Path, meta_lock_file: Path, parent_pid: int, strict_parent: bool):
+    """Acquire exclusive advisory lock for watchdog, or prove an existing holder watches this shell.
+    Returns:
+      - int fd: lock acquired, caller owns watchdog role
+      - None: verified active watchdog is already watching this shell (safe exit 0)
+    Exits with status 1 if lock remains contested by an unverified holder so Service.qml retries.
+    """
+    fd = os.open(meta_lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+    os.set_inheritable(fd, False)
+    signaled_stale_pid = None
+    deadline = time.monotonic() + 2.0
+
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Also check if a verified live watchdog is already running under pidfile (e.g. mid-upgrade)
+            if _is_verified_pidfile_watchdog(lock_file, parent_pid, strict_parent):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+                return None
+
+            my_info = _read_proc_info(os.getpid())
+            payload = json.dumps({
+                "pid": os.getpid(),
+                "parent_pid": parent_pid,
+                "starttime": my_info["starttime"] if my_info else "",
+            }).encode("utf-8")
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, payload)
+            return fd
+        except BlockingIOError:
+            is_valid, stale_holder_pid = _is_verified_watchdog_holder(
+                meta_lock_file, parent_pid, strict_parent
+            )
+            if is_valid:
+                os.close(fd)
+                return None
+
+            if stale_holder_pid and stale_holder_pid != signaled_stale_pid:
+                signaled_stale_pid = stale_holder_pid
+                try:
+                    os.kill(stale_holder_pid, signal.SIGTERM)
+                except Exception:
+                    pass
+
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                sys.exit(1)
+            time.sleep(0.05)
+
+
 def _is_parent_alive(parent_pid: int) -> bool:
     """Return True only while our original parent process is still our live parent.
     Detects both reparenting (to PID 1 or a subreaper such as systemd --user) and zombie/dead parents.
     """
     if parent_pid <= 1 or os.getppid() != parent_pid:
         return False
-    try:
-        os.kill(parent_pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    try:
-        stat_text = Path(f"/proc/{parent_pid}/stat").read_text(encoding="utf-8", errors="ignore")
-        rparen = stat_text.rfind(")")
-        if rparen != -1:
-            state_char = stat_text[rparen + 2 : rparen + 3]
-            if state_char in ("Z", "X"):
-                return False
-    except Exception:
-        pass
-    return True
+    info = _read_proc_info(parent_pid)
+    return info is not None
 
 
 def cmd_watchdog(expected_ppid=None):
@@ -1135,22 +1299,20 @@ def cmd_watchdog(expected_ppid=None):
     When the parent (omarchy-shell / plugin) quits or crashes, resets all windows.
     Also runs background socket2 listener for click-outside auto-retract.
     """
-    parent_pid = expected_ppid if (expected_ppid and expected_ppid > 0) else os.getppid()
+    strict_parent = (expected_ppid is not None and expected_ppid > 0)
+    parent_pid = expected_ppid if strict_parent else os.getppid()
     lock_file = STATE_DIR / "omarchy_holster_watchdog.pid"
-    try:
-        if lock_file.exists():
-            old_pid = int(lock_file.read_text().strip())
-            if old_pid != os.getpid():
-                os.kill(old_pid, 0)
-                return
-    except Exception:
-        pass
+    meta_lock_file = STATE_DIR / "omarchy_holster_watchdog.lock"
+
+    meta_fd = _acquire_watchdog_lock(lock_file, meta_lock_file, parent_pid, strict_parent)
+    if meta_fd is None:
+        return
 
     cleaned = False
     stop_event = threading.Event()
 
     def on_exit(signum=None, frame=None):
-        nonlocal cleaned
+        nonlocal cleaned, meta_fd
         if not cleaned:
             cleaned = True
             stop_event.set()
@@ -1168,6 +1330,16 @@ def cmd_watchdog(expected_ppid=None):
                     lock_file.unlink()
             except Exception:
                 pass
+            if meta_fd is not None:
+                try:
+                    fcntl.flock(meta_fd, fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    os.close(meta_fd)
+                except Exception:
+                    pass
+                meta_fd = None
         sys.exit(0)
 
     # Install cleanup signal handlers BEFORE registering PR_SET_PDEATHSIG so no
